@@ -1,0 +1,24 @@
+# 数据与报告（个人/公司数据，不外传）
+data.json
+data.json.bak-*
+reports/
+
+# 依赖
+node_modules/
+frontend/node_modules/
+
+# 构建产物
+frontend/dist/
+dist/
+
+# Python
+__pycache__/
+*.pyc
+backend/.venv/
+.venv/
+
+# 本地脚本/临时文件
+frontend/m.mjs
+frontend/m2.mjs
+*.log
+.DS_Store
