@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted, onBeforeUnmount, computed } from 'vue'
+import { ref, onMounted, onBeforeUnmount, computed, nextTick } from 'vue'
 
 const props = defineProps({
   modelValue: { type: String, required: true },
@@ -26,44 +26,29 @@ function onDocClick(e) {
   }
 }
 
-function onKeydown(e) {
-  if (!open.value) {
-    if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault()
-      open.value = true
-    }
-    return
-  }
-
-  if (e.key === 'Escape') {
+async function onKeydown(e) {
+  if (e.key === 'Escape' && open.value) {
     e.preventDefault()
+    e.stopPropagation()
     open.value = false
     triggerRef.value?.focus()
     return
   }
-
-  if (e.key === 'ArrowDown') {
-    e.preventDefault()
-    const next = Math.min(activeIndex.value + 1, props.options.length - 1)
-    focusItem(next)
-  } else if (e.key === 'ArrowUp') {
-    e.preventDefault()
-    const prev = Math.max(activeIndex.value - 1, 0)
-    focusItem(prev)
-  } else if (e.key === 'Enter') {
-    e.preventDefault()
-    const focused = root.value?.querySelector('.dd-item:focus')
-    if (focused) {
-      focused.click()
-    } else if (activeIndex.value >= 0) {
-      pick(props.options[activeIndex.value].value)
-    }
-  }
+  if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return
+  e.preventDefault()
+  const wasOpen = open.value
+  open.value = true
+  await nextTick()
+  const items = [...root.value.querySelectorAll('.dd-item')]
+  const current = items.indexOf(document.activeElement)
+  const next = wasOpen && current !== -1
+    ? current + (e.key === 'ArrowDown' ? 1 : -1)
+    : activeIndex.value
+  items[Math.max(0, Math.min(items.length - 1, next))]?.focus()
 }
 
-function focusItem(index) {
-  const items = root.value?.querySelectorAll('.dd-item')
-  items?.[index]?.focus()
+function onFocusOut(event) {
+  if (!root.value.contains(event.relatedTarget)) open.value = false
 }
 
 onMounted(() => document.addEventListener('click', onDocClick, true))
@@ -71,7 +56,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocClick, true))
 </script>
 
 <template>
-  <div ref="root" class="dropdown" :class="{ open }">
+  <div ref="root" class="dropdown" :class="{ open }" @keydown="onKeydown" @focusout="onFocusOut">
     <button
       v-if="$slots.trigger"
       ref="triggerRef"
@@ -81,7 +66,6 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocClick, true))
       aria-haspopup="listbox"
       :aria-controls="menuId"
       @click.stop="open = !open"
-      @keydown="onKeydown"
     >
       <slot name="trigger" :value="modelValue" />
     </button>
@@ -94,7 +78,6 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocClick, true))
       aria-haspopup="listbox"
       :aria-controls="menuId"
       @click.stop="open = !open"
-      @keydown="onKeydown"
     >
       <span>{{ options.find((o) => o.value === modelValue)?.label || modelValue }}</span>
       <svg class="dd-caret" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
@@ -107,11 +90,9 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocClick, true))
         :id="menuId"
         class="dd-menu"
         role="listbox"
-        :aria-activedescendant="`dd-item-${modelValue}`"
       >
         <button
           v-for="o in options"
-          :id="`dd-item-${o.value}`"
           :key="o.value"
           type="button"
           class="dd-item"

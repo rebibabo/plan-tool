@@ -5,7 +5,7 @@ import string
 from datetime import datetime, timezone, date, timedelta
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -21,6 +21,7 @@ app.add_middleware(
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Capture-Revision"],
 )
 
 # 状态与优先级取值，前后端约定一致。
@@ -67,21 +68,26 @@ class TaskPatch(BaseModel):
 
 
 @app.get("/tasks")
-def list_tasks():
+def list_tasks(response: Response):
     data = storage.read()
+    response.headers["X-Capture-Revision"] = data.get("captureRevision", "0")
     return data["tasks"]
 
 
 @app.put("/tasks")
-def replace_tasks(tasks: list[dict]):
+@storage.serialized
+def replace_tasks(tasks: list[dict], x_capture_revision: str = Header("0")):
     """整体替换任务列表，用于前端撤销/重做。"""
     data = storage.read()
+    if x_capture_revision != data.get("captureRevision", "0"):
+        raise HTTPException(409, "任务列表已更新，旧快照已失效")
     data["tasks"] = tasks
     storage.write(data)
     return data["tasks"]
 
 
 @app.post("/tasks", status_code=201)
+@storage.serialized
 def create_task(t: TaskIn):
     if t.priority not in PRIORITIES:
         raise HTTPException(400, f"priority 必须是 {sorted(PRIORITIES)} 之一")
@@ -105,6 +111,7 @@ def create_task(t: TaskIn):
 
 
 @app.patch("/tasks/{task_id}")
+@storage.serialized
 def update_task(task_id: str, patch: TaskPatch):
     if patch.status is not None and patch.status not in STATUSES:
         raise HTTPException(400, f"status 必须是 {sorted(STATUSES)} 之一")
@@ -128,6 +135,7 @@ def update_task(task_id: str, patch: TaskPatch):
 
 
 @app.delete("/tasks/{task_id}", status_code=204)
+@storage.serialized
 def delete_task(task_id: str):
     data = storage.read()
     before = len(data["tasks"])
@@ -171,7 +179,8 @@ def read_report(r: ReportIn):
     path = REPORTS_DIR / filename
     if not path.exists():
         raise HTTPException(404, f"报告 {filename} 不存在，请先用 AI 生成")
-    return {"content": path.read_text(encoding="utf-8"), "path": str(path)}
+    # utf-8-sig：去掉 Windows/编辑器可能写入的 BOM，否则首行「# 标题」无法被 Markdown 识别
+    return {"content": path.read_text(encoding="utf-8-sig"), "path": str(path)}
 
 
 @app.get("/reports/read")
@@ -180,7 +189,7 @@ def read_report_by_name(name: str):
     path = REPORTS_DIR / name
     if not path.exists() or not path.is_file():
         raise HTTPException(404, f"报告 {name} 不存在")
-    return {"content": path.read_text(encoding="utf-8"), "path": str(path)}
+    return {"content": path.read_text(encoding="utf-8-sig"), "path": str(path)}
 
 
 class ReportWriteIn(BaseModel):
@@ -193,7 +202,8 @@ def write_report_by_name(name: str, body: ReportWriteIn):
     if ".." in name or "/" in name or "\\" in name:
         raise HTTPException(400, "非法文件名")
     path = REPORTS_DIR / name
-    path.write_text(body.content, encoding="utf-8")
+    # 写入前去掉 BOM，避免再次污染 Markdown 首行标题
+    path.write_text(body.content.lstrip("\ufeff"), encoding="utf-8")
     return {"name": name, "path": str(path)}
 
 
@@ -215,6 +225,7 @@ def get_weekly_goal():
 
 
 @app.put("/weekly-goal")
+@storage.serialized
 def set_weekly_goal(g: WeeklyGoalIn):
     data = storage.read()
     goal = {"week": _week_start().isoformat(), "text": g.text}

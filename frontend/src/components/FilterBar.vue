@@ -1,7 +1,9 @@
 <script setup>
 import { computed, ref } from 'vue'
+import Icon from './Icon.vue'
 
 const props = defineProps({
+  currentWeek: Boolean,
   keyword: { type: String, default: '' },
   priorities: { type: Array, default: () => [] },
   statuses: { type: Array, default: () => [] },
@@ -62,107 +64,41 @@ function setDdl(value) {
   emit('update:ddl', value)
 }
 
-function clear() {
-  emit('update:keyword', '')
-  emit('update:priorities', [])
-  emit('update:statuses', [])
-  emit('update:ddl', 'all')
-  emit('clear')
-}
+const extraCount = computed(() => props.statuses.length + Number(['has', 'none'].includes(props.ddl)))
 </script>
 
 <template>
-  <div class="filter-chips">
-    <button
-      v-for="p in PRIORITIES"
-      :key="p"
-      type="button"
-      class="filter-chip"
-      :class="{ on: priorities.includes(p) }"
-      @click="togglePriority(p)"
-    >
-      {{ p }}
-    </button>
-    <button
-      type="button"
-      class="filter-chip"
-      :class="{ on: ddl === 'today' }"
-      @click="setDdl(ddl === 'today' ? 'all' : 'today')"
-    >
-      今天
-    </button>
-    <button
-      type="button"
-      class="filter-chip"
-      :class="{ on: ddl === 'overdue' }"
-      @click="setDdl(ddl === 'overdue' ? 'all' : 'overdue')"
-    >
-      已逾期
-    </button>
-    <button
-      type="button"
-      class="filter-toggle"
-      :class="{ on: expanded }"
-      @click="expanded = !expanded"
-    >
-      筛选 {{ expanded ? '▾' : '▸' }}
-    </button>
-    <button
-      v-if="hasFilters"
-      type="button"
-      class="filter-clear"
-      @click="clear"
-    >
-      清除
-    </button>
+  <div class="filters">
+    <label class="filter-search">
+      <Icon name="search" :size="17" />
+      <input type="search" :value="keyword" :placeholder="currentWeek ? '搜索本周任务' : '搜索所选周任务'" aria-label="搜索所选周任务"
+        @input="emit('update:keyword', $event.target.value)" />
+    </label>
+    <div class="filter-chips">
+      <button v-for="p in PRIORITIES" :key="p" class="filter-chip" :aria-pressed="priorities.includes(p)"
+        @click="togglePriority(p)"><i :class="p"></i>{{ p }}</button>
+      <span class="separator"></span>
+      <button class="filter-chip" :aria-pressed="ddl === 'today'" @click="setDdl(ddl === 'today' ? 'all' : 'today')">今天到期</button>
+      <button class="filter-chip" :aria-pressed="ddl === 'overdue'" @click="setDdl(ddl === 'overdue' ? 'all' : 'overdue')">已逾期</button>
+      <button class="filter-toggle" :aria-expanded="expanded" :class="{ on: extraCount }" @click="expanded = !expanded">
+        <Icon name="filter" :size="16" />筛选{{ extraCount || '' }}
+      </button>
+      <button v-if="hasFilters" class="filter-clear" @click="emit('clear')">清除</button>
+    </div>
   </div>
-
   <div v-if="expanded" class="filter-panel">
     <div class="filter-section">
-      <div class="filter-section-title">优先级</div>
+      <span>状态</span>
       <div class="filter-row">
-        <button
-          v-for="p in PRIORITIES"
-          :key="p"
-          type="button"
-          class="filter-chip"
-          :class="{ on: priorities.includes(p) }"
-          @click="togglePriority(p)"
-        >
-          {{ p }}
-        </button>
+        <button v-for="s in STATUSES" :key="s.value" class="filter-chip"
+          :aria-pressed="statuses.includes(s.value)" @click="toggleStatus(s.value)">{{ s.label }}</button>
       </div>
     </div>
-
     <div class="filter-section">
-      <div class="filter-section-title">状态</div>
+      <span>截止时间</span>
       <div class="filter-row">
-        <button
-          v-for="s in STATUSES"
-          :key="s.value"
-          type="button"
-          class="filter-chip"
-          :class="{ on: statuses.includes(s.value) }"
-          @click="toggleStatus(s.value)"
-        >
-          {{ s.label }}
-        </button>
-      </div>
-    </div>
-
-    <div class="filter-section">
-      <div class="filter-section-title">截止时间</div>
-      <div class="filter-row">
-        <button
-          v-for="d in DDL_FILTERS"
-          :key="d.value"
-          type="button"
-          class="filter-chip"
-          :class="{ on: ddl === d.value }"
-          @click="setDdl(d.value)"
-        >
-          {{ d.label }}
-        </button>
+        <button v-for="d in DDL_FILTERS" :key="d.value" class="filter-chip"
+          :aria-pressed="ddl === d.value" @click="setDdl(d.value)">{{ d.label }}</button>
       </div>
     </div>
   </div>

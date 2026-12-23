@@ -1,6 +1,9 @@
 <script setup>
-import { ref, computed, onMounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
+import Icon from './components/Icon.vue'
+import WeekCalendar from './components/WeekCalendar.vue'
+import { addDays, calendarDate, dayKey, startOfDay, weekStart, listDate } from './dates'
 import CalendarView from './components/CalendarView.vue'
 import Dropdown from './components/Dropdown.vue'
 import EmptyState from './components/EmptyState.vue'
@@ -12,14 +15,23 @@ import '@vuepic/vue-datepicker/dist/main.css'
 const API = 'http://localhost:8000'
 const md = new MarkdownIt({ breaks: true, linkify: true })
 
+/** 去掉 UTF-8 BOM，避免首行「# 标题」无法被 Markdown 识别为标题 */
+function renderMd(text) {
+  return md.render(String(text || '').replace(/^\uFEFF/, ''))
+}
 const tasks = ref([])
 const newTitle = ref('')
 const newPriority = ref('P1')
 const loading = ref(false)
 const error = ref('')
 
-// 视图切换：list | calendar
+const views = { list: '任务列表', calendar: '日历', report: '报告' }
 const view = ref('list')
+function selectView(key) {
+  if (view.value === key) return
+  view.value = key
+  if (key === 'report') loadReport()
+}
 // 周分页：当前浏览的周（任意一天代表该周，默认本周）
 const weekCursor = ref(new Date())
 // 筛选
@@ -36,20 +48,16 @@ const editingGoal = ref(false)
 const goalDraft = ref('')
 const goalInput = ref(null)
 
-function weekRangeText() {
-  const d = new Date()
-  const offset = (d.getDay() + 6) % 7 // 周一 = 0
-  const monday = new Date(d)
-  monday.setDate(d.getDate() - offset)
-  const sunday = new Date(monday)
-  sunday.setDate(monday.getDate() + 6)
-  const fmt = (x) => `${x.getMonth() + 1}月${x.getDate()}日`
-  return `${fmt(monday)} – ${fmt(sunday)}`
-}
-
+const goalError = ref('')
 async function loadWeeklyGoal() {
-  const res = await fetch(`${API}/weekly-goal`)
-  if (res.status === 200) weeklyGoal.value = await res.json()
+  goalError.value = ''
+  try {
+    const res = await fetch(`${API}/weekly-goal`)
+    if (!res.ok) throw new Error()
+    weeklyGoal.value = await res.json()
+  } catch {
+    goalError.value = '暂时无法读取本周目标'
+  }
 }
 
 async function startEditGoal() {
@@ -59,16 +67,30 @@ async function startEditGoal() {
   goalInput.value?.focus()
 }
 
+function onGoalViewClick(e) {
+  // 点链接只跳转，不进入编辑
+  if (e.target.closest('a')) return
+  startEditGoal()
+}
+
 async function saveGoal() {
   const text = goalDraft.value.trim()
+  if (!editingGoal.value) return
   editingGoal.value = false
-  if (!text) return
-  const res = await fetch(`${API}/weekly-goal`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
-  })
-  weeklyGoal.value = await res.json()
+  if (!text || text === weeklyGoal.value?.text) return
+  try {
+    const res = await fetch(`${API}/weekly-goal`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+    if (!res.ok) throw new Error()
+    weeklyGoal.value = await res.json()
+    goalError.value = ''
+  } catch {
+    goalError.value = '保存失败，请重新保存'
+    editingGoal.value = true
+  }
 }
 
 // ---- 报告 ----
@@ -156,7 +178,7 @@ function isOverdueDone(t) {
 
 // 任务归属日期 key（已完成 = completedAt，待办 = ddl）。
 function taskDayKey(t) {
-  const iso = t.status === 'done' ? t.completedAt : t.ddl
+  const iso = calendarDate(t)
   return iso ? dayKey(new Date(iso)) : null
 }
 
@@ -214,12 +236,12 @@ const reportGroupedTasks = computed(() => {
 })
 
 // 饼图配色：复用项目已有的优先级 / 状态语义色。
-const PRI_COLORS = { P0: '#e34432', P1: '#e8842c', P2: '#8b8883' }
-const STATUS_COLORS = { todo: '#8b8883', doing: '#0f66ae', done: '#446c3d', blocked: '#e34432' }
+const PRI_COLORS = { P0: '#ec5967', P1: '#f3a23a', P2: '#628df0' }
+const STATUS_COLORS = { todo: '#9daac0', doing: '#396ced', done: '#1bb584', blocked: '#ec5967' }
 
 function pieGradient(counts, colors) {
   const total = Object.values(counts).reduce((a, b) => a + b, 0)
-  if (!total) return { background: 'conic-gradient(#e8e6e3 0 100%)' }
+  if (!total) return { background: 'conic-gradient(#e7edf6 0 100%)' }
   let acc = 0
   const stops = []
   for (const [key, val] of Object.entries(counts)) {
@@ -264,11 +286,13 @@ async function startEditReport() {
 async function saveReport() {
   const content = reportDraft.value
   try {
-    await fetch(`${API}/reports/write?name=${encodeURIComponent(reportFilename())}`, {
+    const res = await fetch(`${API}/reports/write?name=${encodeURIComponent(reportFilename())}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content }),
     })
+    if (!res.ok) throw new Error(res.status)
+    reportError.value = ''
     reportContent.value = content
     reportEditing.value = false
   } catch (e) {
@@ -277,6 +301,7 @@ async function saveReport() {
 }
 
 function cancelReport() {
+  reportError.value = ''
   reportEditing.value = false
 }
 
@@ -295,7 +320,7 @@ function moveReport(dir) {
   const d = new Date(reportCursor.value)
   if (reportType.value === 'day') d.setDate(d.getDate() + dir)
   else if (reportType.value === 'week') d.setDate(d.getDate() + dir * 7)
-  else d.setMonth(d.getMonth() + dir)
+  else d.setMonth(d.getMonth() + dir, 1)
   reportCursor.value = d
 }
 
@@ -319,7 +344,10 @@ function moveMonthWeek(dir) {
   monthWeekIndex.value = Math.min(max, Math.max(0, monthWeekIndex.value + dir))
 }
 
-watch([reportType, reportCursor], loadReport)
+watch([reportType, reportCursor], () => {
+  monthWeekIndex.value = 0
+  loadReport()
+})
 
 // 展开的卡片 id 集合，支持多张同时展开。
 const expanded = ref(new Set())
@@ -330,7 +358,6 @@ const noteDraft = ref('')
 const editingTitleId = ref(null)
 const titleDraft = ref('')
 
-const PRIORITIES = ['P0', 'P1', 'P2']
 const PRIORITY_OPTIONS = [
   { value: 'P0', label: 'P0' },
   { value: 'P1', label: 'P1' },
@@ -347,12 +374,6 @@ function statusLabel(v) {
   return STATUSES.find((s) => s.value === v)?.label || v
 }
 
-function toggleFilter(arr, value) {
-  const i = arr.indexOf(value)
-  if (i >= 0) arr.splice(i, 1)
-  else arr.push(value)
-}
-
 // 问候语
 const greeting = computed(() => {
   const h = new Date().getHours()
@@ -364,26 +385,11 @@ const WEEKDAYS_CN = ['日', '一', '二', '三', '四', '五', '六']
 const today = computed(() => {
   const d = new Date()
   return {
-    monthDay: `${d.getMonth() + 1}月${d.getDate()}日`,
+    monthDay: `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`,
     weekday: `星期${WEEKDAYS_CN[d.getDay()]}`,
   }
 })
 
-// 四象限：重要 = P0/P1，紧急 = 有 ddl 且距今 ≤ 48h（含已过期未完成）。
-const URGENT_MS = 48 * 60 * 60 * 1000
-function isUrgent(t) {
-  if (!t.ddl) return false
-  const ddl = new Date(t.ddl).getTime()
-  const now = Date.now()
-  return ddl - now <= URGENT_MS
-}
-function quadrantKey(t) {
-  const important = t.priority === 'P0' || t.priority === 'P1'
-  const urgent = isUrgent(t)
-  return important && urgent ? 0 : important && !urgent ? 1 : !important && urgent ? 2 : 3
-}
-
-// 筛选 + 排序后的任务列表。
 function todayEnd() {
   const d = new Date()
   d.setHours(23, 59, 59, 999)
@@ -408,28 +414,7 @@ function matchDdlFilter(t) {
   return true
 }
 
-// ---- 周分页 + 按创建日期分组 ----
-
-function startOfDay(d) {
-  const x = new Date(d)
-  x.setHours(0, 0, 0, 0)
-  return x
-}
-
-function addDays(d, n) {
-  const x = new Date(d)
-  x.setDate(x.getDate() + n)
-  return x
-}
-
-function weekStart(d) {
-  const offset = (d.getDay() + 6) % 7 // 周一 = 0
-  return addDays(startOfDay(d), -offset)
-}
-
-function dayKey(d) {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
+// ---- 周分页 + 按任务日期分组 ----
 
 // 当前周 7 天（周一到周日）。
 const weekDays = computed(() => {
@@ -440,8 +425,20 @@ const weekDays = computed(() => {
 const weekTitle = computed(() => {
   const a = weekDays.value[0]
   const b = weekDays.value[6]
-  const fmt = (d) => `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`
-  return `${fmt(a)} – ${fmt(b)}`
+  const showYear = a.getFullYear() !== new Date().getFullYear() || a.getFullYear() !== b.getFullYear()
+  const fmt = (d, year) => (year ? d.getFullYear() + '年' : '') + (d.getMonth() + 1) + '月' + d.getDate() + '日'
+  return fmt(a, showYear) + ' – ' + fmt(b, a.getFullYear() !== b.getFullYear())
+})
+
+const isCurrentWeek = computed(() => weekDays.value.some(isToday))
+const taskCount = computed(() => groupedByDay.value.reduce((sum, day) => sum + day.tasks.length, 0))
+const latestTaskDate = computed(() => {
+  let last = 0
+  for (const task of tasks.value) {
+    const timestamp = Date.parse(listDate(task))
+    if (timestamp > last) last = timestamp
+  }
+  return last ? new Date(last) : null
 })
 
 function moveWeek(dir) {
@@ -463,7 +460,7 @@ function isToday(d) {
   return dayKey(d) === dayKey(new Date())
 }
 
-// 筛选后的任务（不含周分组，分组在下方按创建日期归入当前周）。
+// 筛选后的任务（不含周分组，分组在下方按任务日期归入当前周）。
 const filteredTasks = computed(() => {
   return tasks.value.filter((t) => {
     if (filterKeyword.value && !t.title.toLowerCase().includes(filterKeyword.value.toLowerCase())) return false
@@ -474,19 +471,19 @@ const filteredTasks = computed(() => {
   })
 })
 
-// 按创建日期分组到当前周的 7 天，组内按创建时间排序。
+// 按任务日期分组到当前周；只展示有任务的天（空天不占位）。
 const groupedByDay = computed(() => {
   const buckets = weekDays.value.map((d) => ({ date: d, key: dayKey(d), tasks: [] })).reverse()
   const index = {}
   buckets.forEach((b, i) => { index[b.key] = i })
   for (const t of filteredTasks.value) {
-    const key = dayKey(new Date(t.createdAt || 0))
+    const key = dayKey(new Date(listDate(t) || 0))
     if (key in index) buckets[index[key]].tasks.push(t)
   }
   for (const b of buckets) {
-    b.tasks.sort((a, c) => (c.createdAt || '').localeCompare(a.createdAt || ''))
+    b.tasks.sort((a, c) => Date.parse(listDate(c)) - Date.parse(listDate(a)))
   }
-  return buckets
+  return buckets.filter((b) => b.tasks.length > 0)
 })
 
 const hasActiveFilters = computed(() => {
@@ -503,12 +500,6 @@ function clearFilters() {
   filterPriorities.value = []
   filterStatuses.value = []
   filterDdl.value = 'all'
-}
-
-// 日历点任务 → 切回列表 + 展开该任务。
-function openFromCalendar(task) {
-  expanded.value = new Set([...expanded.value, task.id])
-  view.value = 'list'
 }
 
 function showTaskFromCalendar(task) {
@@ -548,12 +539,16 @@ function pushUndo() {
   redoStack.value = []
 }
 
+let captureRevision = null
 async function applySnapshot(snap) {
-  await fetch(`${API}/tasks`, {
+  const response = await fetch(`${API}/tasks`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Capture-Revision': captureRevision || '0' },
     body: JSON.stringify(snap),
   })
+  if (response.status === 409) {
+    alert('已收到新的完成任务，旧的撤销记录已失效。')
+  }
   await loadTasks()
 }
 
@@ -571,31 +566,57 @@ async function redo() {
   await applySnapshot(snap)
 }
 
-async function loadTasks() {
+let requestId = 0
+async function loadTasks(refresh = false) {
+  const id = ++requestId
   error.value = ''
   // 已有数据时静默刷新：不置 loading，避免列表被 EmptyState 卸载、重挂载后滚动回顶部。
-  if (!tasks.value.length) loading.value = true
+  if (!refresh && !tasks.value.length) loading.value = true
   try {
     const res = await fetch(`${API}/tasks`)
-    tasks.value = await res.json()
+    if (!res.ok) throw new Error()
+    const revision = res.headers.get('X-Capture-Revision') || '0'
+    const loaded = await res.json()
+    if (id !== requestId) return
+    if (refresh && revision === captureRevision) return
+    if (captureRevision !== null && captureRevision !== revision) {
+      undoStack.value = []
+      redoStack.value = []
+    }
+    captureRevision = revision
+    tasks.value = loaded
   } catch (e) {
-    error.value = '加载失败，请确认后端已启动（uvicorn main:app）。'
+    if (!refresh && id === requestId) error.value = '加载失败，请确认后端已启动（uvicorn main:app）。'
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
+const adding = ref(false)
+const addError = ref('')
 async function addTask() {
   const title = newTitle.value.trim()
-  if (!title) return
-  pushUndo()
-  await fetch(`${API}/tasks`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, priority: newPriority.value, status: 'todo' }),
-  })
-  newTitle.value = ''
-  await loadTasks()
+  if (!title || adding.value || loading.value || error.value) return
+  adding.value = true
+  addError.value = ''
+  try {
+    const res = await fetch(`${API}/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title, priority: newPriority.value, status: 'todo' }),
+    })
+    if (!res.ok) throw new Error()
+    pushUndo()
+    newTitle.value = ''
+    newPriority.value = 'P1'
+    goThisWeek()
+    clearFilters()
+    await loadTasks()
+  } catch {
+    addError.value = '添加失败，请检查本地服务后重试。'
+  } finally {
+    adding.value = false
+  }
 }
 
 async function patchTask(task, fields) {
@@ -612,11 +633,15 @@ async function patchTask(task, fields) {
 async function patchTaskOptimistic(task, fields) {
   pushUndo()
   Object.assign(task, fields)
-  await fetch(`${API}/tasks/${task.id}`, {
+  const res = await fetch(`${API}/tasks/${task.id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(fields),
   })
+  if (res.ok && fields.status) {
+    const saved = await res.json()
+    if (task.status === saved.status) task.completedAt = saved.completedAt
+  }
 }
 
 async function toggleTaskDone(task) {
@@ -687,17 +712,19 @@ function cancelNote() {
 }
 
 // ---- 标题编辑 ----
+const vFocus = { mounted: el => el.focus() }
 function startEditTitle(task) {
   editingTitleId.value = task.id
   titleDraft.value = task.title
 }
 
 async function saveTitle(task) {
+  if (editingTitleId.value !== task.id) return
   const title = titleDraft.value.trim()
+  editingTitleId.value = null
   if (title && title !== task.title) {
     await patchTask(task, { title })
   }
-  editingTitleId.value = null
 }
 
 // ---- DDL 编辑 ----
@@ -729,11 +756,11 @@ function ddlClass(ddl, status) {
   return ''
 }
 
-function ddlText(ddl) {
+function ddlText(ddl, status) {
   if (!ddl) return '无截止'
-  const cls = ddlClass(ddl, 'todo')
+  const cls = ddlClass(ddl, status)
   const base = fmtDdl(ddl)
-  if (cls === 'today') return `今天 ${base}`
+  if (cls === 'today') return base.replace(/^\d+月\d+日/, '今天')
   if (cls === 'overdue') return `已逾期 ${base}`
   return base
 }
@@ -776,445 +803,467 @@ function focusNewTask() {
   newTaskInput.value?.focus()
 }
 
+// 只在没有编辑草稿时接收其他客户端记入的任务。
+let refreshTimer
+function refreshCompleted() {
+  if (document.hidden || loading.value || adding.value || editingTitleId.value || editingNoteId.value ||
+      calendarPopupTask.value || ddlSaveTimers.size || tasks.value.some(t => t._newSub)) return
+  loadTasks(true)
+}
 onMounted(() => {
   loadTasks()
   loadWeeklyGoal()
+  refreshTimer = setInterval(refreshCompleted, 30000)
+  document.addEventListener('visibilitychange', refreshCompleted)
+  window.addEventListener('focus', refreshCompleted)
+})
+onBeforeUnmount(() => {
+  clearInterval(refreshTimer)
+  document.removeEventListener('visibilitychange', refreshCompleted)
+  window.removeEventListener('focus', refreshCompleted)
 })
 </script>
 
 <template>
-  <header class="page-head">
-    <div class="brand">
-      <div class="greeting">{{ greeting }}，今天想完成什么？</div>
-      <div class="today-mark">
-        <span class="today-day">{{ today.monthDay }}</span>
-        <span class="today-week">{{ today.weekday }}</span>
+  <header class="site-header">
+    <div class="shell topbar">
+      <div class="brand"><img src="./art/mark.svg" width="35" height="35" alt="" />清晨清单</div>
+      <nav class="view-tabs" aria-label="主导航">
+        <button v-for="(label, key) in views" :key="key"
+          :aria-current="view === key ? 'page' : undefined"
+          @click="selectView(key)">
+          <Icon :name="key" :size="19" />{{ label }}
+        </button>
+      </nav>
+      <div class="undo-bar">
+        <button :disabled="!undoStack.length" @click="undo" title="撤销" aria-label="撤销"><Icon name="undo" />撤销</button>
+        <button :disabled="!redoStack.length" @click="redo" title="重做" aria-label="重做"><Icon name="redo" />重做</button>
       </div>
-    </div>
-    <div class="undo-bar">
-      <button :disabled="!undoStack.length" @click="undo" title="撤销" aria-label="撤销">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path d="M6 3.5 L2.5 7 L6 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M3 7 H10 a3.5 3.5 0 0 1 0 7 H7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-      </button>
-      <button :disabled="!redoStack.length" @click="redo" title="重做" aria-label="重做">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path d="M10 3.5 L13.5 7 L10 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M13 7 H6 a3.5 3.5 0 0 0 0 7 H9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-      </button>
     </div>
   </header>
 
-  <div class="view-tabs">
-    <button :class="{ on: view === 'list' }" @click="view = 'list'">列表</button>
-    <button :class="{ on: view === 'calendar' }" @click="view = 'calendar'">日历</button>
-    <button :class="{ on: view === 'report' }" @click="view = 'report'; loadReport()">报告</button>
-  </div>
-
-  <CalendarView
-    v-if="view === 'calendar'"
-    :tasks="tasks"
-    @show-task="showTaskFromCalendar"
-  />
-
-  <!-- 报告视图 -->
-  <div v-else-if="view === 'report'" class="report-view">
-    <div class="report-nav">
-      <div class="mode-switch">
-        <button :class="{ on: reportType === 'day' }" @click="switchReportType('day')">日</button>
-        <button :class="{ on: reportType === 'week' }" @click="switchReportType('week')">周</button>
-        <button :class="{ on: reportType === 'month' }" @click="switchReportType('month')">月</button>
-      </div>
-      <div class="report-nav-right">
-        <button type="button" aria-label="上一个" @click="moveReport(-1)">‹</button>
-        <span class="report-title" aria-live="polite">{{ reportRange().label }}</span>
-        <button type="button" aria-label="下一个" @click="moveReport(1)">›</button>
-        <button type="button" class="report-today" @click="goReportToday">今天</button>
-        <DatePicker
-          :model-value="reportCursor"
-          :enable-time-picker="false"
-          :clearable="false"
-          :teleport="true"
-          auto-apply
-          @update:model-value="onReportDateChange"
-        >
-          <template #trigger>
-            <button type="button" class="report-jump" title="跳转到某一天">📅</button>
-          </template>
-        </DatePicker>
-      </div>
+  <main class="shell workspace">
+    <div v-if="view === 'list'" class="welcome">
+      <h1>{{ greeting }}，今天想完成什么？</h1>
+      <div><Icon name="calendar" />{{ today.monthDay }} <span>{{ today.weekday }}</span></div>
+    </div>
+    <div v-else class="view-heading">
+      <h1>{{ view === 'calendar' ? '任务日历' : '计划报告' }}</h1>
+      <span v-if="view === 'calendar'">待办按截止日，已完成按完成日</span>
     </div>
 
-    <div class="report-summary">
-      <div class="sum-cards">
-        <div class="sum-card">
-          <div class="sum-num">{{ reportSummary.total }}</div>
-          <div class="sum-label">任务总数</div>
-        </div>
-        <div class="sum-card">
-          <div class="sum-num">{{ reportSummary.completed }}</div>
-          <div class="sum-label">已完成</div>
-        </div>
-        <div class="sum-card">
-          <div class="sum-num">{{ reportSummary.pct }}%</div>
-          <div class="sum-label">完成率</div>
-        </div>
-      </div>
-
-      <div class="pie-row">
-        <div class="pie-card">
-          <div class="pie-title">优先级分布</div>
-          <div class="pie" :style="priorityPie"></div>
-          <div class="pie-legend">
-            <div class="legend-item" v-for="(v, k) in reportSummary.pri" :key="k">
-              <span class="legend-dot" :style="{ background: PRI_COLORS[k] }"></span>
-              <span class="legend-label">{{ k }}</span>
-              <span class="legend-val">{{ v }}</span>
-            </div>
-          </div>
-        </div>
-        <div class="pie-card">
-          <div class="pie-title">状态分布</div>
-          <div class="pie" :style="statusPie"></div>
-          <div class="pie-legend">
-            <div class="legend-item" v-for="(v, k) in reportSummary.status" :key="k">
-              <span class="legend-dot" :style="{ background: STATUS_COLORS[k] }"></span>
-              <span class="legend-label">{{ statusLabel(k) }}</span>
-              <span class="legend-val">{{ v }}</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div class="report-tasks">
-      <button type="button" class="report-tasks-toggle" @click="showReportTasks = !showReportTasks">
-        <span class="rt-arrow" :class="{ open: showReportTasks }">›</span>
-        详细任务（{{ allReportTasks.length }}）
-      </button>
-      <div v-if="showReportTasks" class="report-tasks-list">
-        <div v-if="reportType === 'month'" class="rt-week-nav">
-          <button type="button" @click="moveMonthWeek(-1)">‹</button>
-          <span class="rt-week-title">{{ monthWeeks[monthWeekIndex]?.start.getMonth() + 1 }}月{{ monthWeeks[monthWeekIndex]?.start.getDate() }}日 – {{ monthWeeks[monthWeekIndex]?.end.getMonth() + 1 }}月{{ monthWeeks[monthWeekIndex]?.end.getDate() }}日</span>
-          <button type="button" @click="moveMonthWeek(1)">›</button>
-        </div>
-        <div v-if="allReportTasks.length === 0" class="report-tasks-empty">本区间无任务</div>
-        <template v-for="g in reportGroupedTasks" :key="g.key">
-          <div v-if="g.label" class="rt-day-label">{{ g.label }}</div>
-          <div v-if="g.tasks.length === 0" class="rt-day-empty">无任务</div>
-          <div v-for="t in g.tasks" :key="t.id" class="report-task-item" :class="{ done: t.status === 'done' }" @click="toggleReportTask(t.id)">
-            <div class="rt-row">
-              <span class="rt-expand" :class="{ open: expandedReportTaskIds.has(t.id) }">›</span>
-              <span class="rt-pri" :class="t.priority">{{ t.priority }}</span>
-              <span class="rt-title">{{ t.title }}</span>
-              <span class="rt-status" :class="t.status">{{ statusLabel(t.status) }}</span>
-            </div>
-            <div v-if="t.ddl || t.completedAt" class="rt-meta">
-              <span v-if="t.ddl">截止 {{ fmtDdl(t.ddl) }}</span>
-              <span v-if="t.completedAt">· 完成 {{ fmtCompletedAt(t.completedAt) }}</span>
-              <span v-if="isOverdueDone(t)" class="rt-overdue">逾期完成</span>
-            </div>
-            <template v-if="expandedReportTaskIds.has(t.id)">
-              <div v-if="t.subtasks && t.subtasks.length" class="rt-subtasks">
-                <div v-for="s in t.subtasks" :key="s.id" class="rt-subtask" :class="{ done: s.done }">
-                  <span class="rt-subtask-check">{{ s.done ? '✓' : '○' }}</span>
-                  <span>{{ s.title }}</span>
-                </div>
-              </div>
-              <div v-if="t.note" class="rt-note-full" v-html="md.render(t.note)"></div>
-            </template>
-          </div>
-        </template>
-      </div>
-    </div>
-
-    <div class="report-body">
-      <div v-if="reportEditing" class="report-edit">
-        <div class="report-edit-head">
-          <span class="report-edit-label">编辑报告</span>
-          <button type="button" class="report-copy" @mousedown.prevent @click="copyReport">{{ reportCopied ? '✓ 已复制' : '复制' }}</button>
-        </div>
-        <textarea
-          ref="reportTextarea"
-          v-model="reportDraft"
-          rows="16"
-          placeholder="Markdown 报告…"
-        ></textarea>
-        <div class="report-edit-actions">
-          <button type="button" class="mini" @click="cancelReport">取消</button>
-          <button type="button" class="mini primary" @click="saveReport">保存</button>
-        </div>
-      </div>
-      <div v-else class="report-content" @click="startEditReport">
-        <div v-if="reportLoading" class="report-hint">正在加载…</div>
-        <div v-else-if="reportError" class="report-error">{{ reportError }}</div>
-        <div v-else-if="reportContent" class="report-preview" v-html="md.render(reportContent)"></div>
-        <div v-else class="report-hint">暂无报告。用 CLI 生成摘要、AI 补写正文，或直接点击编辑。</div>
-      </div>
-    </div>
-  </div>
-
-  <!-- 列表视图 -->
-  <template v-else>
-    <div class="weekly-goal" :class="{ empty: !weeklyGoal }">
-      <div class="weekly-goal-head">
-        <span class="weekly-goal-label">🎯 本周目标</span>
-        <span class="weekly-goal-range">{{ weekRangeText() }}</span>
-      </div>
-      <div v-if="editingGoal" class="weekly-goal-edit">
-        <textarea
-          ref="goalInput"
-          v-model="goalDraft"
-          rows="2"
-          placeholder="这周想达成什么？一句话说清…"
-          @blur="saveGoal"
-        ></textarea>
-      </div>
-      <div v-else class="weekly-goal-text" @click="startEditGoal">
-        {{ weeklyGoal?.text || '点击设置本周目标…' }}
-      </div>
-    </div>
-
-    <div class="list-toolbar">
-      <input
-        v-model="filterKeyword"
-        class="filter-search"
-        type="text"
-        placeholder="搜索任务…"
-      />
-    </div>
-
-    <div class="week-nav">
-      <button type="button" aria-label="上一周" @click="moveWeek(-1)">‹</button>
-      <button type="button" class="week-today" @click="goThisWeek">今天</button>
-      <span class="week-title" aria-live="polite">{{ weekTitle }}</span>
-      <button type="button" aria-label="下一周" @click="moveWeek(1)">›</button>
-    </div>
-
-    <FilterBar
-      v-model:keyword="filterKeyword"
-      v-model:priorities="filterPriorities"
-      v-model:statuses="filterStatuses"
-      v-model:ddl="filterDdl"
-      @clear="clearFilters"
+    <CalendarView
+      v-if="view === 'calendar'"
+      :tasks="tasks"
+      @show-task="showTaskFromCalendar"
     />
 
-    <div class="new-task">
-      <input
-        ref="newTaskInput"
-        v-model="newTitle"
-        type="text"
-        placeholder="今天要完成的第一件事是…"
-        @keyup.enter="addTask"
-      />
-      <button @click="addTask">新增</button>
-    </div>
-
-    <EmptyState
-      v-if="error"
-      icon="error"
-      title="出错了"
-      :description="error"
-    />
-
-    <EmptyState
-      v-else-if="loading"
-      loading
-      title="正在加载今日任务…"
-    />
-
-    <EmptyState
-      v-else-if="tasks.length === 0"
-      icon="clipboard"
-      title="今天还没有任务"
-      description="把第一件想做的事写下来，开启一天。"
-      action-text="添加任务"
-      @action="focusNewTask"
-    />
-
-    <EmptyState
-      v-else-if="filteredTasks.length === 0"
-      icon="search"
-      title="没有符合条件的任务"
-      description="试试更换关键词或清除筛选。"
-      action-text="清除筛选"
-      @action="clearFilters"
-    />
-
-    <div v-else class="week-list">
-      <div
-        v-for="(day, i) in groupedByDay"
-        :key="day.key"
-        class="day-group"
-        :class="{ today: isToday(day.date) }"
-      >
-        <div class="day-head">
-          <span class="day-weekday">{{ weekdayName(day.date) }}</span>
-          <span class="day-date">{{ day.date.getMonth() + 1 }}月{{ day.date.getDate() }}日</span>
-          <span class="day-count">{{ day.tasks.length }} 个任务</span>
+    <!-- 报告视图 -->
+    <div v-else-if="view === 'report'" class="report-view">
+      <div class="report-nav">
+        <div class="mode-switch">
+          <button :class="{ on: reportType === 'day' }" @click="switchReportType('day')">日</button>
+          <button :class="{ on: reportType === 'week' }" @click="switchReportType('week')">周</button>
+          <button :class="{ on: reportType === 'month' }" @click="switchReportType('month')">月</button>
         </div>
-        <div v-if="day.tasks.length === 0" class="day-empty">无任务</div>
-      <div
-        v-for="t in day.tasks"
-        :key="t.id"
-        class="task"
-        :class="{ done: t.status === 'done' }"
-      >
-        <div class="task-row">
-          <button
-            type="button"
-            class="task-check"
-            :aria-label="t.status === 'done' ? '标记为未完成' : '标记为已完成'"
-            @click="toggleTaskDone(t)"
+        <div class="report-nav-right">
+          <button type="button" aria-label="上一个" @click="moveReport(-1)">‹</button>
+          <span class="report-title" aria-live="polite">{{ reportRange().label }}</span>
+          <button type="button" aria-label="下一个" @click="moveReport(1)">›</button>
+          <button type="button" class="report-today" @click="goReportToday">今天</button>
+          <DatePicker
+            :model-value="reportCursor"
+            :enable-time-picker="false"
+            :clearable="false"
+            :teleport="true"
+            auto-apply
+            @update:model-value="onReportDateChange"
           >
-            <svg viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path
-                d="M2.5 6.5 L5 9 L9.5 3.5"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
+            <template #trigger>
+              <button type="button" class="report-jump" title="跳转到某一天"><Icon name="calendar" /></button>
+            </template>
+          </DatePicker>
+        </div>
+      </div>
+
+      <div class="report-summary">
+        <div class="sum-cards">
+          <div class="sum-card">
+            <div class="sum-num">{{ reportSummary.total }}</div>
+            <div class="sum-label">任务总数</div>
+          </div>
+          <div class="sum-card">
+            <div class="sum-num">{{ reportSummary.completed }}</div>
+            <div class="sum-label">已完成</div>
+          </div>
+          <div class="sum-card">
+            <div class="sum-num">{{ reportSummary.pct }}%</div>
+            <div class="sum-label">完成率</div>
+          </div>
+        </div>
+
+        <div class="pie-row">
+          <div class="pie-card">
+            <div class="pie-title">优先级分布</div>
+            <div class="pie" :style="priorityPie"></div>
+            <div class="pie-legend">
+              <div class="legend-item" v-for="(v, k) in reportSummary.pri" :key="k">
+                <span class="legend-dot" :style="{ background: PRI_COLORS[k] }"></span>
+                <span class="legend-label">{{ k }}</span>
+                <span class="legend-val">{{ v }}</span>
+              </div>
+            </div>
+          </div>
+          <div class="pie-card">
+            <div class="pie-title">状态分布</div>
+            <div class="pie" :style="statusPie"></div>
+            <div class="pie-legend">
+              <div class="legend-item" v-for="(v, k) in reportSummary.status" :key="k">
+                <span class="legend-dot" :style="{ background: STATUS_COLORS[k] }"></span>
+                <span class="legend-label">{{ statusLabel(k) }}</span>
+                <span class="legend-val">{{ v }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="report-tasks">
+        <button type="button" class="report-tasks-toggle" :aria-expanded="showReportTasks" @click="showReportTasks = !showReportTasks">
+          <span class="rt-arrow" :class="{ open: showReportTasks }">›</span>
+          详细任务（{{ allReportTasks.length }}）
+        </button>
+        <div v-if="showReportTasks" class="report-tasks-list">
+          <div v-if="reportType === 'month'" class="rt-week-nav">
+            <button type="button" @click="moveMonthWeek(-1)">‹</button>
+            <span class="rt-week-title">{{ monthWeeks[monthWeekIndex]?.start.getMonth() + 1 }}月{{ monthWeeks[monthWeekIndex]?.start.getDate() }}日 – {{ monthWeeks[monthWeekIndex]?.end.getMonth() + 1 }}月{{ monthWeeks[monthWeekIndex]?.end.getDate() }}日</span>
+            <button type="button" @click="moveMonthWeek(1)">›</button>
+          </div>
+          <div v-if="allReportTasks.length === 0" class="report-tasks-empty">本区间无任务</div>
+          <template v-for="g in reportGroupedTasks" :key="g.key">
+            <div v-if="g.label" class="rt-day-label">{{ g.label }}</div>
+            <div v-if="g.tasks.length === 0" class="rt-day-empty">无任务</div>
+            <div v-for="t in g.tasks" :key="t.id" class="report-task-item" tabindex="0" role="button"
+              :aria-expanded="expandedReportTaskIds.has(t.id)" @keydown.enter="toggleReportTask(t.id)"
+              @keydown.space.prevent="toggleReportTask(t.id)" :class="{ done: t.status === 'done' }" @click="toggleReportTask(t.id)">
+              <div class="rt-row">
+                <span class="rt-expand" :class="{ open: expandedReportTaskIds.has(t.id) }">›</span>
+                <span class="rt-pri" :class="t.priority">{{ t.priority }}</span>
+                <span class="rt-title">{{ t.title }}</span>
+                <span class="rt-status" :class="t.status">{{ statusLabel(t.status) }}</span>
+              </div>
+              <div v-if="t.ddl || t.completedAt" class="rt-meta">
+                <span v-if="t.ddl">截止 {{ fmtDdl(t.ddl) }}</span>
+                <span v-if="t.completedAt">· 完成 {{ fmtCompletedAt(t.completedAt) }}</span>
+                <span v-if="isOverdueDone(t)" class="rt-overdue">逾期完成</span>
+              </div>
+              <template v-if="expandedReportTaskIds.has(t.id)">
+                <div v-if="t.subtasks && t.subtasks.length" class="rt-subtasks">
+                  <div v-for="s in t.subtasks" :key="s.id" class="rt-subtask" :class="{ done: s.done }">
+                    <span class="rt-subtask-check">{{ s.done ? '✓' : '○' }}</span>
+                    <span>{{ s.title }}</span>
+                  </div>
+                </div>
+                <div v-if="t.note" class="rt-note-full" v-html="renderMd(t.note)"></div>
+              </template>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <div class="report-body">
+        <div v-if="reportEditing" class="report-edit">
+          <div class="report-edit-head">
+            <span class="report-edit-label">编辑报告</span>
+            <button type="button" class="report-copy" @mousedown.prevent @click="copyReport">{{ reportCopied ? '✓ 已复制' : '复制' }}</button>
+          </div>
+          <textarea
+            ref="reportTextarea"
+            v-model="reportDraft"
+            rows="16"
+            placeholder="Markdown 报告…"
+          ></textarea>
+          <div v-if="reportError" role="alert">{{ reportError }}</div>
+          <div class="report-edit-actions">
+            <button type="button" class="mini" @click="cancelReport">取消</button>
+            <button type="button" class="mini primary" @click="saveReport">保存</button>
+          </div>
+        </div>
+        <div v-else class="report-content" @click="!reportLoading && !reportError && !$event.target.closest('a') && startEditReport()">
+          <button v-if="!reportLoading && !reportError" type="button" class="report-edit-link" @click.stop="startEditReport">
+            <Icon name="edit" :size="16" />{{ reportContent ? '编辑报告' : '写报告' }}
           </button>
+          <div v-if="reportLoading" class="report-hint">正在加载…</div>
+          <div v-else-if="reportError" class="report-error">{{ reportError }} <button @click.stop="loadReport">重试</button></div>
+          <div v-else-if="reportContent" class="report-preview" v-html="renderMd(reportContent)"></div>
+          <div v-else class="report-hint">这段时间还没有报告，点击这里开始写。</div>
+        </div>
+      </div>
+    </div>
 
-          <div class="task-main">
-            <input
-              v-if="editingTitleId === t.id"
-              v-model="titleDraft"
-              class="title-input"
-              type="text"
-              @keyup.enter="saveTitle(t)"
-              @keyup.esc="editingTitleId = null"
-              @blur="saveTitle(t)"
-            />
-            <span v-else class="task-title" @click="toggleExpand(t.id)" @dblclick="startEditTitle(t)">{{ t.title }}</span>
+    <!-- 未完成任务按创建日期分周，已完成任务按完成日期分周。 -->
+    <div v-else class="planner">
+      <section class="board panel" aria-label="任务清单">
+        <div class="board-head">
+          <h2>任务清单 <span v-if="!error && !loading" class="count">{{ taskCount }}</span></h2>
+          <div class="week-nav">
+            <button class="icon-btn" aria-label="上一周" @click="moveWeek(-1)"><Icon name="left" /></button>
+            <span aria-live="polite">{{ weekTitle }}</span>
+            <button class="icon-btn" aria-label="下一周" @click="moveWeek(1)"><Icon name="right" /></button>
+            <button class="week-today" @click="goThisWeek">本周</button>
+          </div>
+        </div>
+        <form class="new-task" @submit.prevent="addTask">
+          <input ref="newTaskInput" v-model="newTitle" :readonly="adding" aria-label="任务名称"
+            placeholder="输入新任务，按 Enter 添加" />
+          <Dropdown v-model="newPriority" :options="PRIORITY_OPTIONS">
+            <template #trigger>
+              <span class="pri" :class="newPriority" title="新任务优先级">
+                <Icon name="flag" :size="16" />{{ newPriority }}<Icon name="down" :size="13" />
+              </span>
+            </template>
+          </Dropdown>
+          <button type="submit" class="add-btn" aria-label="添加任务" :disabled="adding || loading || !!error"
+            @click="!newTitle.trim() && focusNewTask()"><Icon name="plus" />{{ adding ? '添加中' : '添加任务' }}</button>
+        </form>
+        <p v-if="addError" role="alert">{{ addError }}</p>
+        <FilterBar
+          :current-week="isCurrentWeek"
+          v-model:keyword="filterKeyword"
+          v-model:priorities="filterPriorities"
+          v-model:statuses="filterStatuses"
+          v-model:ddl="filterDdl"
+          @clear="clearFilters"
+        />
 
-            <div class="task-meta">
-              <DatePicker
-                :model-value="t.ddl ? new Date(t.ddl) : null"
-                :enable-time-picker="true"
-                :clearable="true"
-                :teleport="true"
-                auto-apply
-                :time-config="{ timePickerInline: true }"
-                :config="{ closeOnAutoApply: false }"
-                @update:model-value="onDdlChange(t, $event)"
-              >
-                <template #trigger>
+        <EmptyState
+          v-if="error"
+          icon="error"
+          title="无法加载任务"
+          action-text="重新加载"
+          @action="loadTasks()"
+          :description="error"
+        />
+
+        <EmptyState
+          v-else-if="loading"
+          loading
+          title="正在加载任务…"
+        />
+
+        <EmptyState
+          v-else-if="!taskCount && hasActiveFilters"
+          icon="search"
+          title="这一周没有匹配的任务"
+          description="试试其他关键词，或切换到其他周。"
+          action-text="清除筛选"
+          @action="clearFilters"
+        />
+        <EmptyState
+          v-else-if="!taskCount"
+          icon="clipboard"
+          :title="isCurrentWeek ? '本周还没有任务' : '这一周没有任务'"
+          :description="isCurrentWeek ? '在上方写下第一件想做的事吧。' : '已完成任务按完成日期显示，其他任务按创建日期显示。'"
+          :action-text="latestTaskDate ? '查看最近有任务的一周' : '添加任务'"
+          @action="latestTaskDate ? weekCursor = new Date(latestTaskDate) : focusNewTask()"
+        />
+
+        <div v-else class="week-list">
+          <div
+            v-for="day in groupedByDay"
+            :key="day.key"
+            class="day-group"
+            :class="{ today: isToday(day.date) }"
+          >
+            <div class="day-head">
+              <span class="day-weekday">{{ isToday(day.date) ? '今天' : weekdayName(day.date) }}</span>
+              <span class="day-date">{{ day.date.getMonth() + 1 }}月{{ day.date.getDate() }}日</span>
+              <span class="day-count">{{ day.tasks.length }} 个任务</span>
+            </div>
+            <div
+              v-for="t in day.tasks"
+              :key="t.id"
+              class="task"
+              :class="{ done: t.status === 'done' }"
+            >
+              <div class="task-row">
+                <button
+                  type="button"
+                  class="task-check"
+                  :aria-label="t.status === 'done' ? '标记为未完成' : '标记为已完成'"
+                  @click="toggleTaskDone(t)"
+                >
+                  <svg viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                    <path
+                      d="M2.5 6.5 L5 9 L9.5 3.5"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+
+                <div class="task-main">
+                  <input
+                    v-if="editingTitleId === t.id"
+                    v-focus
+                    v-model="titleDraft"
+                    class="title-input"
+                    type="text"
+                    @keyup.enter="saveTitle(t)"
+                    @keyup.esc="editingTitleId = null"
+                    @blur="saveTitle(t)"
+                  />
+                  <span v-else class="task-title" role="button" tabindex="0" :aria-expanded="expanded.has(t.id)"
+                    @keydown.enter="toggleExpand(t.id)" @keydown.space.prevent="toggleExpand(t.id)"
+                    @click="toggleExpand(t.id)" @dblclick="startEditTitle(t)">{{ t.title }}</span>
+
+                  <div class="task-meta">
+                    <DatePicker
+                      :model-value="t.ddl ? new Date(t.ddl) : null"
+                      :enable-time-picker="true"
+                      :clearable="true"
+                      :teleport="true"
+                      auto-apply
+                      :time-config="{ timePickerInline: true }"
+                      :config="{ closeOnAutoApply: false }"
+                      @update:model-value="onDdlChange(t, $event)"
+                    >
+                      <template #trigger>
+                        <button
+                          type="button"
+                          class="task-ddl"
+                          :class="[t.ddl ? ddlClass(t.ddl, t.status) : 'empty']"
+                        >
+                          <Icon name="clock" :size="14" /><span v-if="t.ddl">{{ ddlText(t.ddl, t.status) }}</span>
+                          <span v-else>设置截止时间</span>
+                        </button>
+                      </template>
+                    </DatePicker>
+                    <span v-if="t.subtasks?.length" title="子任务进度"><Icon name="list" :size="15" />{{ progress(t).done }}/{{ progress(t).total }}</span>
+                    <Icon v-if="t.note" name="note" :size="14" />
+                    <span v-if="t.status === 'done' && t.completedAt" class="task-completed">
+                      ✓ {{ fmtCompletedAt(t.completedAt) }}
+                    </span>
+                  </div>
+                </div>
+
+                <div class="task-actions">
+                  <Dropdown
+                    :model-value="t.priority"
+                    :options="PRIORITY_OPTIONS"
+                    @update:model-value="patchTask(t, { priority: $event })"
+                  >
+                    <template #trigger>
+                      <span class="pri" :class="t.priority"><Icon name="flag" :size="15" />{{ t.priority }}</span>
+                    </template>
+                  </Dropdown>
+                  <Dropdown
+                    :model-value="t.status"
+                    :options="STATUSES"
+                    @update:model-value="changeStatus(t, $event)"
+                  >
+                    <template #trigger>
+                      <span class="st" :class="t.status">{{ statusLabel(t.status) }}<Icon name="down" :size="13" /></span>
+                    </template>
+                  </Dropdown>
                   <button
                     type="button"
-                    class="task-ddl"
-                    :class="[t.ddl ? ddlClass(t.ddl, t.status) : 'empty']"
+                    class="task-expand"
+                    :aria-expanded="expanded.has(t.id)"
+                    :aria-label="expanded.has(t.id) ? '收起详情' : '展开详情'"
+                    @click="toggleExpand(t.id)"
                   >
-                    <span v-if="t.ddl">⏱ {{ ddlText(t.ddl) }}</span>
-                    <span v-else>+ 截止时间</span>
+                    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                      <path
+                        d="M3.5 5.5 L7 9 L10.5 5.5"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
                   </button>
-                </template>
-              </DatePicker>
-              <span v-if="t.status === 'done' && t.completedAt" class="task-completed">
-                ✓ {{ fmtCompletedAt(t.completedAt) }}
-              </span>
-            </div>
-          </div>
+                </div>
+              </div>
 
-          <div class="task-actions">
-            <Dropdown
-              :model-value="t.priority"
-              :options="PRIORITY_OPTIONS"
-              @update:model-value="patchTask(t, { priority: $event })"
-            >
-              <template #trigger>
-                <span class="pri" :class="t.priority">{{ t.priority }}</span>
-              </template>
-            </Dropdown>
-            <Dropdown
-              :model-value="t.status"
-              :options="STATUSES"
-              @update:model-value="changeStatus(t, $event)"
-            >
-              <template #trigger>
-                <span class="st" :class="t.status">{{ statusLabel(t.status) }}</span>
-              </template>
-            </Dropdown>
-            <button
-              type="button"
-              class="task-expand"
-              :aria-expanded="expanded.has(t.id)"
-              :aria-label="expanded.has(t.id) ? '收起详情' : '展开详情'"
-              @click="toggleExpand(t.id)"
-            >
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-                <path
-                  d="M3.5 5.5 L7 9 L10.5 5.5"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-            </button>
-          </div>
-        </div>
+              <!-- 展开区：子任务 + 备注 + 删除 -->
+              <div v-if="expanded.has(t.id)" class="detail">
+                <!-- 进度条 -->
+                <div v-if="progress(t).total > 0" class="progress-row">
+                  <div class="bar"><div class="fill" :style="{ width: progress(t).pct + '%' }"></div></div>
+                  <span class="progress-text">{{ progress(t).done }}/{{ progress(t).total }}</span>
+                </div>
 
-        <!-- 展开区：子任务 + 备注 + 删除 -->
-        <div v-if="expanded.has(t.id)" class="detail">
-          <!-- 进度条 -->
-          <div v-if="progress(t).total > 0" class="progress-row">
-            <div class="bar"><div class="fill" :style="{ width: progress(t).pct + '%' }"></div></div>
-            <span class="progress-text">{{ progress(t).done }}/{{ progress(t).total }}</span>
-          </div>
+                <!-- 子任务 -->
+                <div class="subtasks">
+                  <div v-for="s in t.subtasks || []" :key="s.id" class="subtask">
+                    <label class="circle-check">
+                      <input
+                        type="checkbox"
+                        :checked="s.done"
+                        @change="toggleSubtask(t, s)"
+                      />
+                      <span class="circle"></span>
+                    </label>
+                    <span :class="{ done: s.done }">{{ s.title }}</span>
+                    <button class="mini danger" @click="removeSubtask(t, s)">删</button>
+                  </div>
+                  <div class="subtask-add">
+                    <input
+                      v-model="t._newSub"
+                      type="text"
+                      placeholder="加个子任务…"
+                      @keyup.enter="addSubtask(t)"
+                    />
+                    <button class="mini" @click="addSubtask(t)">加</button>
+                  </div>
+                </div>
 
-          <!-- 子任务 -->
-          <div class="subtasks">
-            <div v-for="s in t.subtasks || []" :key="s.id" class="subtask">
-              <label class="circle-check">
-                <input
-                  type="checkbox"
-                  :checked="s.done"
-                  @change="toggleSubtask(t, s)"
-                />
-                <span class="circle"></span>
-              </label>
-              <span :class="{ done: s.done }">{{ s.title }}</span>
-              <button class="mini danger" @click="removeSubtask(t, s)">删</button>
-            </div>
-            <div class="subtask-add">
-              <input
-                v-model="t._newSub"
-                type="text"
-                placeholder="加个子任务…"
-                @keyup.enter="addSubtask(t)"
-              />
-              <button class="mini" @click="addSubtask(t)">加</button>
-            </div>
-          </div>
+                <!-- 备注 -->
+                <div class="note">
+                  <div v-if="editingNoteId === t.id" class="note-edit">
+                    <textarea v-focus v-model="noteDraft" rows="5" placeholder="Markdown 备注…"></textarea>
+                    <div class="note-actions">
+                      <button class="mini" @click="saveNote(t)">保存</button>
+                      <button class="mini" @click="cancelNote">取消</button>
+                    </div>
+                  </div>
+                  <div v-else class="note-view" tabindex="0" role="button" @keydown.enter.self="startEditNote(t)"
+                    @click="!$event.target.closest('a') && startEditNote(t)">
+                    <div v-if="t.note" v-html="renderMd(t.note)"></div>
+                    <span v-else class="note-hint">＋ 添加备注</span>
+                  </div>
+                </div>
 
-          <!-- 备注 -->
-          <div class="note">
-            <div v-if="editingNoteId === t.id" class="note-edit">
-              <textarea v-model="noteDraft" rows="5" placeholder="Markdown 备注…"></textarea>
-              <div class="note-actions">
-                <button class="mini" @click="saveNote(t)">保存</button>
-                <button class="mini" @click="cancelNote">取消</button>
+                <div class="actions">
+                  <button @click="startEditTitle(t)">编辑标题</button>
+                  <button class="danger" @click="removeTask(t)">删除任务</button>
+                </div>
               </div>
             </div>
-            <div v-else class="note-view" @click="startEditNote(t)">
-              <div v-if="t.note" v-html="md.render(t.note)"></div>
-              <span v-else class="note-hint">＋ 添加备注</span>
-            </div>
-          </div>
-
-          <div class="actions">
-            <button class="danger" @click="removeTask(t)">删除任务</button>
           </div>
         </div>
-      </div>
-      </div>
+      </section>
+
+      <aside class="sidebar">
+        <section class="weekly-goal panel">
+          <div class="side-head">
+            <h2><Icon name="goal" :size="21" />本周目标</h2>
+            <button v-if="!editingGoal && !goalError" class="icon-btn" aria-label="编辑本周目标" @click="startEditGoal"><Icon name="edit" :size="17" /></button>
+          </div>
+          <div v-if="goalError" role="alert">{{ goalError }} <button v-if="!editingGoal" @click="loadWeeklyGoal">重试</button></div>
+          <textarea v-if="editingGoal" ref="goalInput" v-model="goalDraft" rows="4" aria-label="本周目标"
+            placeholder="写下本周目标，支持 Markdown" @blur="saveGoal" @keydown.esc="editingGoal = false"
+            @keydown.ctrl.enter.exact="saveGoal" @keydown.meta.enter.exact="saveGoal"></textarea>
+          <div v-else-if="weeklyGoal?.text" class="weekly-goal-md" @click="onGoalViewClick" v-html="renderMd(weeklyGoal.text)"></div>
+          <button v-else-if="!goalError" class="set-goal" @click="startEditGoal"><Icon name="plus" :size="16" />设置本周目标</button>
+        </section>
+        <WeekCalendar :cursor="weekCursor" :tasks="tasks" @select="weekCursor = $event" />
+      </aside>
     </div>
-  </template>
+  </main>
 
   <!-- 日历任务详情弹窗 -->
   <TaskPopup

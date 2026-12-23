@@ -19,6 +19,7 @@ from pathlib import Path
 # 让 cli.py 能 import backend/ 下的 storage（data.json 定位依赖 storage 内部逻辑）。
 sys.path.insert(0, str(Path(__file__).resolve().parent / "backend"))
 import storage  # noqa: E402
+import footprints  # noqa: E402
 
 STATUSES = {"todo", "doing", "done", "blocked"}
 PRIORITIES = {"P0", "P1", "P2"}
@@ -75,6 +76,7 @@ def _require_task(task_id):
 
 # ---- 各命令 ----
 
+@storage.serialized
 def add_task(args) -> int:
     if args.priority not in PRIORITIES:
         print(f"错误：priority 必须是 {sorted(PRIORITIES)} 之一", file=sys.stderr)
@@ -111,16 +113,109 @@ def add_task(args) -> int:
     return 0
 
 
+def _parse_status_filter(raw: str):
+    """解析逗号分隔 status；非法值返回 (None, error_msg)。"""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        return None, "status 过滤不能为空"
+    bad = [p for p in parts if p not in STATUSES]
+    if bad:
+        return None, f"非法 status：{bad}，可选 {sorted(STATUSES)}"
+    return set(parts), None
+
+
+def _ddl_date(task):
+    return _iso_to_date(task.get("ddl"))
+
+
+def _filter_tasks(tasks, *, keyword=None, statuses=None, today=False, week=False, active=False):
+    """按关键词 / 状态 / 今日或本周 DDL / active 过滤。statuses=None 表示不过滤状态。"""
+    out = list(tasks)
+    if keyword:
+        out = _find_by_keyword(out, keyword)
+    if statuses is not None:
+        out = [t for t in out if t.get("status") in statuses]
+    if today and week:
+        raise ValueError("--today 与 --week 不能同时使用")
+    if today:
+        d = date.today()
+        out = [t for t in out if _ddl_date(t) == d]
+    elif week:
+        start, end = _week_range(date.today())
+        out = [t for t in out if (dd := _ddl_date(t)) is not None and start <= dd <= end]
+    if active:
+        # 未完成，且无 DDL 或 DDL 未早于 30 天前（丢掉长期僵尸待办的噪音）
+        floor = date.today() - timedelta(days=30)
+        filtered = []
+        for t in out:
+            if t.get("status") == "done":
+                continue
+            dd = _ddl_date(t)
+            if dd is None or dd >= floor:
+                filtered.append(t)
+        out = filtered
+    return out
+
+
+def _print_task_line(t):
+    subs = len(t.get("subtasks", []))
+    ddl = f"  截止 {t['ddl']}" if t.get("ddl") else ""
+    print(f"  [{t['priority']}] {t['id']}  {t['title']}  ({t['status']}, {subs} 子任务{ddl})")
+
+
 def list_tasks(args) -> int:
     data = storage.read()
     tasks = data["tasks"]
-    if args.keyword:
-        tasks = _find_by_keyword(tasks, args.keyword)
-    print(f"共 {len(tasks)} 个任务：")
+
+    if args.all and args.status:
+        print("错误：--all 与 --status 不能同时使用", file=sys.stderr)
+        return 1
+    if args.today and args.week:
+        print("错误：--today 与 --week 不能同时使用", file=sys.stderr)
+        return 1
+
+    if args.all:
+        statuses = None
+    elif args.status:
+        statuses, err = _parse_status_filter(args.status)
+        if err:
+            print(f"错误：{err}", file=sys.stderr)
+            return 1
+    else:
+        # 默认排除已完成，避免 AI 通读历史 done
+        statuses = STATUSES - {"done"}
+
+    try:
+        tasks = _filter_tasks(
+            tasks,
+            keyword=args.keyword,
+            statuses=statuses,
+            today=args.today,
+            week=args.week,
+            active=args.active,
+        )
+    except ValueError as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return 1
+
+    scope = []
+    if args.today:
+        scope.append("今日DDL")
+    elif args.week:
+        scope.append("本周DDL")
+    if args.active:
+        scope.append("active")
+    if args.all:
+        scope.append("含done")
+    elif args.status:
+        scope.append(f"status={args.status}")
+    else:
+        scope.append("排除done")
+    label = "，".join(scope) if scope else ""
+
+    print(f"共 {len(tasks)} 个任务" + (f"（{label}）：" if label else "："))
     for t in tasks:
-        subs = len(t.get("subtasks", []))
-        ddl = f"  截止 {t['ddl']}" if t.get("ddl") else ""
-        print(f"  [{t['priority']}] {t['id']}  {t['title']}  ({t['status']}, {subs} 子任务{ddl})")
+        _print_task_line(t)
     return 0
 
 
@@ -137,10 +232,73 @@ def get_task(args) -> int:
     for s in subs:
         mark = "✓" if s.get("done") else " "
         print(f"    [{mark}] {s.get('id')}  {s.get('title')}")
-    if task.get("note"):
+    note = task.get("note") or ""
+    if note:
+        if args.full:
+            shown = note
+            truncated = False
+        else:
+            limit = args.note_max
+            if limit is not None and limit >= 0 and len(note) > limit:
+                shown = note[:limit]
+                truncated = True
+            else:
+                shown = note
+                truncated = False
         print("  备注：")
-        for line in task["note"].splitlines():
+        for line in shown.splitlines() or [shown]:
             print(f"    {line}")
+        if truncated:
+            print(f"    …（已截断，共 {len(note)} 字；全文：cli.py get {task['id']} --full）")
+    return 0
+
+
+def today_view(args) -> int:
+    """今日视图：本周目标 + 今日 DDL 任务 + 进行中但非今日 DDL（避免漏掉）。"""
+    data = storage.read()
+    today = date.today()
+    week_start = _week_start()
+    week_end = week_start + timedelta(days=6)
+
+    goal = data.get("weeklyGoal")
+    print(f"📅 今日视图（{today.isoformat()}）")
+    if goal and goal.get("week") == week_start.isoformat():
+        print(f"本周目标（{week_start} ~ {week_end}）：{goal.get('text')}")
+    else:
+        print(f"本周目标：未设置（范围 {week_start} ~ {week_end}）")
+    print()
+
+    open_statuses = STATUSES - {"done"}
+    today_tasks = _filter_tasks(
+        data["tasks"], statuses=open_statuses, today=True
+    )
+    print(f"今日截止（{len(today_tasks)}，排除 done）：")
+    if today_tasks:
+        for t in today_tasks:
+            _print_task_line(t)
+    else:
+        print("  （无）")
+    print()
+
+    completed = [t for t in data["tasks"] if t.get("status") == "done" and _iso_to_date(t.get("completedAt")) == today]
+    print(f"今日已完成（{len(completed)}）：")
+    for t in completed:
+        _print_task_line(t)
+    if not completed:
+        print("  （无）")
+    print()
+
+    today_ids = {t.get("id") for t in today_tasks}
+    doing_else = [
+        t for t in data["tasks"]
+        if t.get("status") == "doing" and t.get("id") not in today_ids
+    ]
+    print(f"进行中·非今日DDL（{len(doing_else)}）：")
+    if doing_else:
+        for t in doing_else:
+            _print_task_line(t)
+    else:
+        print("  （无）")
     return 0
 
 
@@ -156,6 +314,7 @@ def find_task(args) -> int:
     return 0
 
 
+@storage.serialized
 def update_task(args) -> int:
     data, task = _require_task(args.task_id)
 
@@ -210,10 +369,16 @@ def update_task(args) -> int:
 
     print(f"✅ 已更新任务 {task['id']}：{task['title']}")
     for key in fields:
-        print(f"   {key} → {task.get(key)}")
+        val = task.get(key)
+        # note 可能很长，只回长度，避免刷屏进 AI 上下文
+        if key == "note" and isinstance(val, str) and len(val) > 80:
+            print(f"   note → （{len(val)} 字，cli.py get {task['id']} --full 查看）")
+        else:
+            print(f"   {key} → {val}")
     return 0
 
 
+@storage.serialized
 def delete_task(args) -> int:
     data, task = _require_task(args.task_id)
     data["tasks"] = [t for t in data["tasks"] if t.get("id") != args.task_id]
@@ -222,6 +387,7 @@ def delete_task(args) -> int:
     return 0
 
 
+@storage.serialized
 def goal(args) -> int:
     """查看 / 设置 / 清空本周目标。"""
     week_start = _week_start()
@@ -283,7 +449,7 @@ def _month_range(d):
 
 def _iso_to_date(iso):
     try:
-        return datetime.fromisoformat(iso).date()
+        return datetime.fromisoformat(iso).astimezone().date()
     except (ValueError, TypeError):
         return None
 
@@ -328,6 +494,19 @@ def _print_task(t):
         for i, ln in enumerate(lines):
             prefix = "    备注：" if i == 0 else "          "
             print(f"{prefix}{ln}")
+
+
+def record_done(args):
+    title = args.title.strip()
+    if not title or "\n" in title:
+        print("请提供一行任务标题", file=sys.stderr)
+        return 1
+    task, result = footprints.complete(title, args.note.strip())
+    if not task:
+        print(result, file=sys.stderr)
+        return 1
+    print(f"{result} {task['id']}  {task['title']} (done)")
+    return 0
 
 
 def _print_report_data(label, s):
@@ -434,6 +613,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    done = sub.add_parser("done", help="记录今天完成的任务，同名时复用已有任务")
+    done.add_argument("title", help="动词和成果，例如「优化 plan-tool 前端界面」")
+    done.add_argument("-n", "--note", default="", help="简短的成果说明")
+    done.set_defaults(func=record_done)
+
     a = sub.add_parser("add", help="新增任务")
     a.add_argument("title", help="任务名称")
     a.add_argument("--priority", "-p", default="P1", choices=sorted(PRIORITIES), help="优先级，默认 P1")
@@ -443,13 +627,36 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--subtask", "-t", action="append", default=[], help="子任务标题，可重复传入")
     a.set_defaults(func=add_task)
 
-    l = sub.add_parser("list", help="列出所有任务（可按标题关键词过滤）")
+    l = sub.add_parser("list", help="列出任务（默认排除 done；可按今日/本周 DDL、status 过滤）")
     l.add_argument("--keyword", "-k", default=None, help="标题关键词过滤")
+    l.add_argument("--today", action="store_true", help="只看 DDL 落在今天的任务")
+    l.add_argument("--week", action="store_true", help="只看 DDL 落在本周（周一至周日）的任务")
+    l.add_argument(
+        "--status",
+        default=None,
+        help="按状态过滤，逗号分隔，如 todo,doing；与 --all 互斥",
+    )
+    l.add_argument("--all", action="store_true", help="包含已完成；默认排除 done")
+    l.add_argument(
+        "--active",
+        action="store_true",
+        help="未完成且（无 DDL 或 DDL 不早于 30 天前）",
+    )
     l.set_defaults(func=list_tasks)
 
     g = sub.add_parser("get", help="按 id 查看单个任务详情")
     g.add_argument("task_id", help="任务 id，如 t-bju1")
+    g.add_argument(
+        "--note-max",
+        type=int,
+        default=400,
+        help="备注最大输出字数，默认 400；--full 时忽略",
+    )
+    g.add_argument("--full", action="store_true", help="输出完整备注，不截断")
     g.set_defaults(func=get_task)
+
+    td = sub.add_parser("today", help="今日视图：本周目标 + 今日 DDL + 进行中非今日")
+    td.set_defaults(func=today_view)
 
     f = sub.add_parser("find", help="按标题关键词搜索，返回候选 id")
     f.add_argument("keyword", help="标题关键词")

@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed } from 'vue'
+import { addDays, calendarDate, dayKey as fmtDay, weekStart } from '../dates'
 import EmptyState from './EmptyState.vue'
 
 const props = defineProps({ tasks: { type: Array, default: () => [] } })
@@ -9,30 +10,13 @@ const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
 const viewMode = ref('month') // month | week | day
 const cursor = ref(new Date()) // 当前浏览的日期
 
-// ---- 日期工具 ----
-function startOfDay(d) {
-  const x = new Date(d)
-  x.setHours(0, 0, 0, 0)
-  return x
-}
-function addDays(d, n) {
-  const x = new Date(d)
-  x.setDate(x.getDate() + n)
-  return x
-}
-function fmtDay(d) {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
-function isSameDay(a, b) {
-  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
-}
-
-// 有 ddl 的任务 → 按日期归集。无 ddl 的不进日历。
+// 每个任务只显示一次，所有日历视图共用同一份分组。
 const byDate = computed(() => {
   const map = {}
   for (const t of props.tasks) {
-    if (!t.ddl) continue
-    const key = fmtDay(new Date(t.ddl))
+    const date = calendarDate(t)
+    if (!date) continue
+    const key = fmtDay(new Date(date))
     ;(map[key] ||= []).push(t)
   }
   return map
@@ -45,8 +29,7 @@ function tasksOn(d) {
 // 月视图：当月 42 格，从周一开始。
 const monthCells = computed(() => {
   const first = new Date(cursor.value.getFullYear(), cursor.value.getMonth(), 1)
-  const offset = (first.getDay() + 6) % 7 // 周一=0
-  const start = addDays(first, -offset)
+  const start = weekStart(first)
   const cells = []
   for (let i = 0; i < 42; i++) cells.push(addDays(start, i))
   return cells
@@ -54,9 +37,7 @@ const monthCells = computed(() => {
 
 // 周视图：本周周一开始 7 天。
 const weekCells = computed(() => {
-  const d = new Date(cursor.value)
-  const offset = (d.getDay() + 6) % 7
-  const start = addDays(d, -offset)
+  const start = weekStart(cursor.value)
   return Array.from({ length: 7 }, (_, i) => addDays(start, i))
 })
 
@@ -76,23 +57,28 @@ const weekTitle = computed(() => {
 })
 
 function move(dir) {
+  selectedDay.value = null
   const d = new Date(cursor.value)
-  if (viewMode.value === 'month') d.setMonth(d.getMonth() + dir)
+  if (viewMode.value === 'month') d.setMonth(d.getMonth() + dir, 1)
   else if (viewMode.value === 'week') d.setDate(d.getDate() + dir * 7)
   else d.setDate(d.getDate() + dir)
   cursor.value = d
 }
 function goToday() {
+  selectedDay.value = null
   cursor.value = new Date()
 }
 
 // 切换视图时回到今天，避免沿用之前浏览的日期。
 function switchMode(mode) {
+  selectedDay.value = null
   viewMode.value = mode
   cursor.value = new Date()
 }
 
 const todayKey = fmtDay(new Date())
+const selectedDay = ref(null)
+const agendaDay = computed(() => selectedDay.value || cursor.value)
 </script>
 
 <template>
@@ -123,13 +109,20 @@ const todayKey = fmtDay(new Date())
           class="cell"
           :class="{ dim: cell.getMonth() !== cursor.getMonth(), today: fmtDay(cell) === todayKey }"
         >
+          <button class="month-pick" :aria-pressed="fmtDay(cell) === fmtDay(agendaDay)"
+            :aria-label="fmtDay(cell) + '，' + tasksOn(cell).length + ' 个任务'" @click="selectedDay = cell">
+            {{ cell.getDate() }}
+            <span v-if="tasksOn(cell).length" class="due-dots">
+              <i v-for="t in tasksOn(cell).slice(0, 3)" :key="t.id" :class="[t.priority, { done: t.status === 'done' }]"></i>
+            </span>
+          </button>
           <span class="cell-day">{{ cell.getDate() }}</span>
           <div class="cell-tasks">
             <button
               v-for="t in tasksOn(cell)"
               :key="t.id"
               type="button"
-              class="cell-task pri-chip"
+              class="cell-task pri-chip" :title="t.title"
               :class="[t.priority, { done: t.status === 'done' }]"
               @click="emit('show-task', t)"
             >
@@ -137,6 +130,14 @@ const todayKey = fmtDay(new Date())
             </button>
           </div>
         </div>
+      </div>
+      <div class="month-agenda" aria-live="polite">
+        <h2>{{ agendaDay.getMonth() + 1 }}月{{ agendaDay.getDate() }}日</h2>
+        <div v-if="!tasksOn(agendaDay).length">这天没有任务</div>
+        <button v-for="t in tasksOn(agendaDay)" :key="t.id" class="cell-task pri-chip" :title="t.title"
+          :class="[t.priority, { done: t.status === 'done' }]" @click="emit('show-task', t)">
+          {{ t.title }}
+        </button>
       </div>
     </div>
 
@@ -157,7 +158,7 @@ const todayKey = fmtDay(new Date())
             v-for="t in tasksOn(cell)"
             :key="t.id"
             type="button"
-            class="cell-task pri-chip"
+            class="cell-task pri-chip" :title="t.title"
             :class="[t.priority, { done: t.status === 'done' }]"
             @click="emit('show-task', t)"
           >
@@ -172,15 +173,15 @@ const todayKey = fmtDay(new Date())
       <EmptyState
         v-if="tasksOn(cursor).length === 0"
         icon="calendar"
-        title="这天没有到期任务"
-        description="休息一下吧，或者去列表页添加新任务。"
+        title="这天没有任务"
+        description="未设置截止时间的待办可以在任务列表中查看。"
       />
       <div v-else class="day-tasks">
         <button
           v-for="t in tasksOn(cursor)"
           :key="t.id"
           type="button"
-          class="cell-task pri-chip"
+          class="cell-task pri-chip" :title="t.title"
           :class="[t.priority, { done: t.status === 'done' }]"
           @click="emit('show-task', t)"
         >

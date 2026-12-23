@@ -1,4 +1,5 @@
 <script setup>
+import Icon from './Icon.vue'
 import { reactive, onMounted, onBeforeUnmount, ref, nextTick } from 'vue'
 import MarkdownIt from 'markdown-it'
 import Dropdown from './Dropdown.vue'
@@ -91,6 +92,10 @@ function save() {
     note: draft.note,
     subtasks: draft.subtasks,
   }
+  // 弹窗打开期间，Hook 可能已更新备注或完成状态。仅提交用户修改过的字段。
+  for (const key of Object.keys(fields)) {
+    if (JSON.stringify(fields[key]) === JSON.stringify(props.task[key])) delete fields[key]
+  }
   emit('save', fields)
 }
 
@@ -181,7 +186,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
         >
           <template #trigger>
             <button type="button" class="popup-ddl-btn" :class="{ empty: !draft.ddl }">
-              <span v-if="draft.ddl">⏱ {{ fmtDdl(draft.ddl) }}</span>
+              <span v-if="draft.ddl"><Icon name="clock" :size="15" /> {{ fmtDdl(draft.ddl) }}</span>
               <span v-else>+ 设置截止时间</span>
             </button>
           </template>
